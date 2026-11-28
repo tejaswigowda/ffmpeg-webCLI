@@ -314,7 +314,7 @@
     .input2-highlight { animation: input2-pulse 1s ease; border-radius: 7px; }
   </style>
 </head>
-<body>
+<body data-webcli-status="idle">
 
 <header>
   <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#6366f1" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -336,7 +336,7 @@
   </header> 
 <div class="container">
 
-  <!-- Hash-JSON command grammar: #cmd=<encodeURIComponent(JSON.stringify(command))> -->
+  <!-- Hash-JSON command grammar: #cmd=<encodeURIComponent(JSON.stringify(command))>; compact form: #run=<op>&<arg>=<value> -->
   <div class="hashcmd-banner hidden" id="hashCmdBanner" role="status"></div>
 
   <!-- Status -->
@@ -1231,6 +1231,7 @@ let currentObjectURL = null;  // object URL backing the input <video> preview
 let vidDur    = 0;
 let currentOp    = 'convert';
 let outBlob      = null;
+let outDataURL   = '';
 let outExt       = 'mp4';
 let lastFormatBeforeGif = 'mp4';  // Store format when switching to gif, restore when switching away
 let rawInput2File = null;
@@ -1271,9 +1272,10 @@ const batchQueue = [];  // Array of {file, status: 'pending'|'processing'|'done'
 let batchCurrent = null;  // Index of currently processing file
 
 // ── Hash-JSON command grammar state ───────────────────
-// A validated {op, args, run} parsed from #cmd=..., waiting for a file (or for
-// hashCmd.run !== false) before it is dispatched. See buildHashCommandArgs().
+// A validated {op, args, run} parsed from #cmd=... or #run=..., waiting for a
+// file (or for hashCmd.run !== false) before it is dispatched.
 let pendingHashCommand = null;
+let pendingWebcliRun = false;
 
 function onSubtitleFileChange(input) {
   if (!input.files.length) return;
@@ -3679,6 +3681,7 @@ async function renderOutput(data, ext) {
   outBlob = new Blob([data.buffer], { type: mime(ext) });
   // Use a data: URL — no blob: URL means no range-request failures.
   const url = await blobToDataURL(outBlob);
+  outDataURL = url;
 
   const audioExts = ['mp3','aac','wav','ogg','flac'];
   const imageExts = ['jpg','png'];
@@ -5216,7 +5219,7 @@ async function confirmAutoCaptionTranscript() {
   }
 }
 
-// ── Hash-JSON command grammar ──────────────────────────
+// ── Hash command and URL-run grammars ──────────────────
 // A command is a small JSON object carried in the URL hash:
 //   #cmd=<encodeURIComponent(JSON.stringify({ op, args, run }))>
 // It describes an OPERATION only (never the file) and is a new entry point
@@ -5321,6 +5324,46 @@ function parseHashCommand() {
     return { ok: false, error: 'malformed JSON in #cmd — ' + ((e && e.message) || e) };
   }
   return validateCommand(raw);
+}
+
+// Compact URL-run form. The media itself is still supplied through the local
+// file input; only operation parameters are carried in the fragment.
+function parseHashRun() {
+  const hash = location.hash;
+  if (!hash || hash === '#') return null;
+  const params = new URLSearchParams(hash.slice(1));
+  if (!params.has('run')) return null;
+
+  const op = params.get('run');
+  const fail = (error) => ({ ok: false, error, webcliRun: true, op });
+  for (const key of params.keys()) {
+    if (params.getAll(key).length !== 1) return fail(`URL parameter '${key}' must appear once`);
+  }
+
+  const schema = HASH_CMD_OPS[op];
+  if (!schema) {
+    const result = validateCommand({ op, args: {}, run: true });
+    return { ...result, webcliRun: true, op };
+  }
+
+  const args = {};
+  for (const key of params.keys()) {
+    if (key === 'run') continue;
+    const spec = schema.args[key];
+    if (!spec) return fail(`unknown parameter '${key}' for op '${op}'`);
+    const value = params.get(key);
+    if (spec.type === 'integer' || spec.type === 'number') {
+      const pattern = spec.type === 'integer'
+        ? /^-?\d+$/
+        : /^-?(?:\d+(?:\.\d*)?|\.\d+)$/;
+      if (!pattern.test(value)) return fail(`${op}.${key} must be a ${spec.type}`);
+      args[key] = Number(value);
+    } else {
+      args[key] = value;
+    }
+  }
+
+  return { ...validateCommand({ op, args, run: true }), webcliRun: true, op };
 }
 
 function showHashCmdBanner(msg, kind) {
@@ -5434,12 +5477,22 @@ function buildHashCommandArgs(cmd, inName) {
 // render pipeline as runProcess(). document.body.dataset.hashCmdStatus tracks
 // progress ('running'|'done'|'error') for the Playwright demo to poll.
 async function runHashCommand(cmd) {
+  const webcliRun = pendingWebcliRun;
   if (!inputFile) return;
   if (!isLoaded()) {
+    if (webcliRun) document.body.dataset.webcliStatus = 'loading';
     await loadFFmpeg();
-    if (!isLoaded()) return;
+    if (!isLoaded()) {
+      if (webcliRun) {
+        publishWebcliRunError(cmd.op, 'ffmpeg.wasm could not be loaded: ' + document.getElementById('statusText').textContent);
+        pendingHashCommand = null;
+        pendingWebcliRun = false;
+      }
+      return;
+    }
   }
 
+  if (webcliRun) document.body.dataset.webcliStatus = 'running';
   const btn = document.getElementById('processBtn');
   btn.disabled = true;
   btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Processing…';
@@ -5477,39 +5530,89 @@ async function runHashCommand(cmd) {
     await ffmpeg.deleteFile(inName).catch(() => {});
     await ffmpeg.deleteFile(finalOut).catch(() => {});
     document.body.dataset.hashCmdStatus = 'done';
+    if (webcliRun) {
+      window.__webcli_result = {
+        ok: true,
+        op: cmd.op,
+        artifact: {
+          mime: outBlob.type,
+          name: finalOut,
+          size: outBlob.size,
+          dataUrl: outDataURL,
+        },
+        error: null,
+        meta: {
+          tool: 'ffmpeg.webcli.app',
+          command: 'ffmpeg ' + args.join(' '),
+          input: { name: inputFile.name, size: inputFile.size },
+          args: cmd.args,
+        },
+      };
+      document.body.dataset.webcliStatus = 'done';
+    }
   } catch (err) {
     const errMsg = (err instanceof Error ? err.message : String(err)) || 'unknown error';
     addLog('Hash command error: ' + errMsg, 'err');
     document.body.dataset.hashCmdStatus = 'error';
     document.body.dataset.hashCmdError  = errMsg;
+    if (webcliRun) publishWebcliRunError(cmd.op, errMsg);
     try { await ffmpeg.deleteFile(inName); } catch (_) {}
   } finally {
     btn.disabled = false;
     btn.innerHTML = '<i class="fas fa-gear"></i> Process Video';
     releaseWakeLock();
     pendingHashCommand = null; // consumed
+    pendingWebcliRun = false;
   }
+}
+
+function publishWebcliRunError(op, error) {
+  window.__webcli_result = { ok: false, op, artifact: null, error, meta: { tool: 'ffmpeg.webcli.app' } };
+  document.body.dataset.webcliStatus = 'error';
 }
 
 // Entry point: called on load and on every hashchange.
 function handleHashCommand() {
-  const result = parseHashCommand();
+  const runResult = parseHashRun();
+  const webcliRun = runResult !== null;
+  const result = webcliRun ? runResult : parseHashCommand();
   hideHashCmdBanner();
-  if (result === null) { pendingHashCommand = null; return; }
+  if (result === null) {
+    pendingHashCommand = null;
+    pendingWebcliRun = false;
+    document.body.dataset.webcliStatus = 'idle';
+    delete window.__webcli_result;
+    return;
+  }
   if (!result.ok) {
     pendingHashCommand = null;
+    pendingWebcliRun = false;
     addLog('Hash command rejected: ' + result.error, 'err');
-    showHashCmdBanner('Invalid #cmd — ' + result.error, 'err');
+    showHashCmdBanner((webcliRun ? 'Invalid #run — ' : 'Invalid #cmd — ') + result.error, 'err');
     document.body.dataset.hashCmdStatus = 'invalid';
     document.body.dataset.hashCmdError  = result.error;
+    if (webcliRun) {
+      publishWebcliRunError(result.op, result.error);
+    } else {
+      document.body.dataset.webcliStatus = 'idle';
+      delete window.__webcli_result;
+    }
     return;
   }
   pendingHashCommand = result.cmd;
+  pendingWebcliRun = webcliRun;
   document.body.dataset.hashCmdStatus = 'preloaded';
   delete document.body.dataset.hashCmdError;
+  if (webcliRun) {
+    document.body.dataset.webcliStatus = inputFile ? 'running' : 'loading';
+    delete window.__webcli_result;
+  } else {
+    document.body.dataset.webcliStatus = 'idle';
+    delete window.__webcli_result;
+  }
   addLog(`Hash command preloaded: ${result.cmd.op} ${JSON.stringify(result.cmd.args)}`, 'ok');
   showHashCmdBanner(
-    `Recipe loaded: ${result.cmd.op} ${JSON.stringify(result.cmd.args)}` + (inputFile ? '' : ' — add a file to run it'),
+    `${webcliRun ? 'Run' : 'Recipe'} loaded: ${result.cmd.op} ${JSON.stringify(result.cmd.args)}` + (inputFile ? '' : ' — add a local file to run it'),
     'ok'
   );
   preloadOpFromCommand(result.cmd);

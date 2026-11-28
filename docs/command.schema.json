@@ -2,7 +2,7 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://tejaswigowda.com/ffmpeg-webCLI/command.schema.json",
   "title": "ffmpeg-webCLI hash command",
-  "description": "A single operation carried in the page URL hash as #cmd=<encodeURIComponent(JSON.stringify(command))>. Describes only the OPERATION — the input file is never part of this JSON; it is provided separately (user file picker, or an agent injecting a file into the page). Validated host-side in docs/index.html before any execution. Single-op only for this MVP — no chaining, no versioning, no extension points.",
+  "description": "A single operation carried in the page URL hash as #cmd=<encodeURIComponent(JSON.stringify(command))>. The same closed operation set also accepts the compact #run=<op>&<arg>=<value> form. Describes only the OPERATION — the input file is never part of the URL; it is provided separately (user file picker, or an agent injecting a file into the page). Validated host-side in docs/index.html before any execution. Single-op only for this MVP — no chaining, no versioning, no extension points.",
   "type": "object",
   "additionalProperties": false,
   "required": ["op", "args"],

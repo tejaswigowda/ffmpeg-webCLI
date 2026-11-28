@@ -403,6 +403,20 @@ npx serve docs
 
 ---
 
+## URL runs
+
+The five validated operations supported by `#cmd=` recipes also have a compact URL form:
+
+```
+#run=trim&start=1.5&end=4
+#run=convert&format=webm
+#run=compress&crf=28&preset=fast
+#run=extract_audio&format=wav
+#run=gif&fps=12&width=480
+```
+
+The fragment contains only the operation and its parameters. Provide the media separately through the normal local file picker or drop zone; the app never fetches a media URL or uploads the selected file. Once the file is loaded, the operation runs through the same validated FFmpeg pipeline. Automation can read `body[data-webcli-status]` and `window.__webcli_result`; the result artifact includes a data URL. Existing `#cmd=` recipes remain supported.
+
 ## Use it from another page
 
 Besides the `#cmd=` recipes, a page that opens this tool in a popup can send it files and get one back, with no upload (`docs/handoff.js`, tested by `test/handoff.test.mjs`). The op is `mux`: a video, plus a narration WAV and/or WebVTT captions, in; one MP4 out, with the video **copied** (not re-encoded), the audio encoded to AAC and the captions as a soft `mov_text` track. [Strata](https://strataeditor.dev) uses it to make a single-file MP4 next to a published HLS render. Only the window that opened this one, at `https://strataeditor.dev` or `localhost`, is answered.

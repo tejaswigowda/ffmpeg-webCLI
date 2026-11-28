@@ -305,4 +305,57 @@ describe('standalone', { skip }, () => {
     assert.deepEqual(errors, []);
     await page.close();
   });
+
+  test('URL run waits for a local file and returns the processed artifact', async () => {
+    const page = await context.newPage();
+    const requests = [];
+    page.on('request', (request) => requests.push({ method: request.method(), url: request.url() }));
+    try {
+      await page.goto(`${tool.url}#run=trim&start=0.2&end=0.8`);
+      await page.waitForFunction(() => document.body.dataset.webcliStatus === 'loading');
+      await page.setInputFiles('#fileInput', fixtures['master.mp4']);
+      await page.waitForFunction(
+        () => ['done', 'error'].includes(document.body.dataset.webcliStatus),
+        { timeout: 120000 },
+      );
+
+      const result = await page.evaluate(async () => {
+        const run = window.__webcli_result;
+        if (!run?.artifact?.dataUrl) return { run };
+        const response = await fetch(run.artifact.dataUrl);
+        const bytes = new Uint8Array(await response.arrayBuffer());
+        return {
+          run,
+          signature: String.fromCharCode(...bytes.slice(4, 8)),
+        };
+      });
+
+      assert.equal(await page.locator('body').getAttribute('data-webcli-status'), 'done');
+      assert.equal(result.run.ok, true);
+      assert.equal(result.run.op, 'trim');
+      assert.equal(result.run.artifact.mime, 'video/mp4');
+      assert.equal(result.run.artifact.name, 'output.mp4');
+      assert.ok(result.run.artifact.size > 0);
+      assert.equal(result.signature, 'ftyp');
+      assert.deepEqual(result.run.meta.args, { start: 0.2, end: 0.8 });
+      assert.equal(result.run.meta.input.name, 'master.mp4');
+      assert.ok(requests.every(({ method }) => method !== 'POST'), 'the selected file is not sent to a server');
+    } finally {
+      await page.close();
+    }
+  });
+
+  test('URL run rejects parameters outside the existing operation schema', async () => {
+    const page = await context.newPage();
+    try {
+      await page.goto(`${tool.url}#run=trim&start=0.2&end=0.8&codec=copy`);
+      await page.waitForFunction(() => document.body.dataset.webcliStatus === 'error');
+      const result = await page.evaluate(() => window.__webcli_result);
+      assert.equal(result.ok, false);
+      assert.match(result.error, /unknown parameter 'codec' for op 'trim'/);
+      assert.equal(result.artifact, null);
+    } finally {
+      await page.close();
+    }
+  });
 });
